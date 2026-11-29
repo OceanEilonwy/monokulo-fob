@@ -391,6 +391,7 @@ impl HttpTransport for Transport {
     ) -> impl Send + Future<Output = Result<Vec<u8>, InterfaceError>> {
         let url = format!("{}/{route}", self.base);
         let json = !route.ends_with(".bin");
+        let batch = route == "json_rpc" && body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[');
         let client = self.client.clone();
         let requests = self.requests.clone();
         async move {
@@ -401,7 +402,7 @@ impl HttpTransport for Transport {
             loop {
                 let request = client.post(&url).body(body.clone());
                 let request = if json { request.header("Content-Type", "application/json") } else { request };
-                match Self::send(request, &requests, response_size_limit).await {
+                match Self::send(request, &requests, response_size_limit, batch).await {
                     Err(InterfaceError::InterfaceError(e)) if attempt < 2 && crate::fetch::stale(&e) => attempt += 1,
                     other => return other,
                 }
@@ -411,11 +412,23 @@ impl HttpTransport for Transport {
 }
 
 impl Transport {
-    async fn send(request: reqwest::RequestBuilder, requests: &AtomicU64, response_size_limit: Option<usize>) -> Result<Vec<u8>, InterfaceError> {
+    async fn send(
+        request: reqwest::RequestBuilder,
+        requests: &AtomicU64,
+        response_size_limit: Option<usize>,
+        batch: bool,
+    ) -> Result<Vec<u8>, InterfaceError> {
         requests.fetch_add(1, Ordering::Relaxed);
         let err = |e: reqwest::Error| InterfaceError::InterfaceError(failure_text(e));
         let mut response = request.send().await.map_err(err)?;
         if !response.status().is_success() {
+            // Cuprate's Axum extractor rejects JSON-RPC 2.0 batch arrays on
+            // /json_rpc with HTTP 422 before the JSON-RPC handler runs.
+            // monero-daemon-rpc only falls back to single requests when it sees
+            // JSON-RPC error -32700, so translate a 422 on a batch request.
+            if batch && response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+                return Ok(br#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"batch requests not supported"}}"#.to_vec());
+            }
             return Err(InterfaceError::InterfaceError(format!("node answered {}", response.status())));
         }
         // Read it all before the connection goes back to the pool. The length
@@ -609,5 +622,58 @@ mod tests {
         assert_eq!(*marked.pin.lock().unwrap(), fingerprint(CERT));
         assert_eq!(marked.shown(MONEROD_CERT), Err(CertProblem::Changed));
         assert_eq!(verifier(Some(rustls::CertificateError::BadSignature), true, None).shown(CERT), Err(CertProblem::Invalid), "a broken one still isn't");
+    }
+
+    #[tokio::test]
+    async fn json_rpc_batch_422_falls_back_and_single_422_still_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut request = vec![];
+                    let mut buf = [0; 4096];
+                    let body = loop {
+                        let Ok(n) = stream.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let head = String::from_utf8_lossy(&request[..end]);
+                        let len = head
+                            .to_ascii_lowercase()
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + len {
+                            break String::from_utf8_lossy(&request[end + 4..end + 4 + len]).into_owned();
+                        }
+                    };
+                    let (status, text) = if body.trim_start().starts_with('[') || body.contains("\"bad\"") {
+                        (422, "Failed to deserialize the JSON body")
+                    } else {
+                        (200, r#"{"jsonrpc":"2.0","id":0,"result":"0000000000000000000000000000000000000000000000000000000000000000"}"#)
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let transport = Transport::new(&url, false).unwrap();
+        let daemon = monero_daemon_rpc::MoneroDaemon::new(transport.clone()).await.expect("batch 422 should fall back to single requests");
+        let res = daemon.json_rpc_call("on_get_block_hash", Some("[0]".into()), 0).await.unwrap();
+        assert_eq!(res, r#""0000000000000000000000000000000000000000000000000000000000000000""#);
+
+        let single_err = transport.post("json_rpc", br#"{"jsonrpc":"2.0","id":0,"method":"bad"}"#.to_vec(), None).await.unwrap_err();
+        assert!(format!("{single_err:?}").contains("422"));
     }
 }
